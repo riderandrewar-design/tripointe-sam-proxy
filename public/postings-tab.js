@@ -1,173 +1,215 @@
-/* Cleared Postings tab. Renders into <div id="cleared-postings"></div>.
-   All text is set with textContent and all handlers with addEventListener,
-   so odd characters in job titles cannot break the page. */
+/* Cleared postings tab. Uses the dashboard's own card, badge and button styles.
+   Loads the first time the tab is opened, and searches only when asked. */
 (function () {
-  'use strict';
-  const root = document.getElementById('cleared-postings');
+  "use strict";
+  var root = document.getElementById("tab-postings");
   if (!root) return;
 
-  const CSS = `
-  #cleared-postings{color:inherit;font:inherit}
-  #cleared-postings .cp-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0 0 12px}
-  #cleared-postings input,#cleared-postings select,#cleared-postings button{font:inherit;font-size:14px;padding:7px 10px;border:1px solid #8a94a6;border-radius:6px;background:transparent;color:inherit}
-  #cleared-postings select option{color:#111;background:#fff}
-  #cleared-postings .cp-focus{flex:1 1 240px;min-width:0}
-  #cleared-postings .cp-go{background:#1d4ed8;border-color:#1d4ed8;color:#fff;font-weight:600;cursor:pointer}
-  #cleared-postings .cp-go:disabled{opacity:.6;cursor:default}
-  #cleared-postings :focus-visible{outline:2px solid #3b82f6;outline-offset:2px}
-  #cleared-postings .cp-msg{min-height:1.4em;margin:0 0 12px;font-size:14px}
-  #cleared-postings .cp-msg.err{color:#dc2626;font-weight:600}
-  #cleared-postings .cp-wrap{overflow-x:auto}
-  #cleared-postings table{border-collapse:collapse;width:100%;font-size:14px}
-  #cleared-postings th,#cleared-postings td{text-align:left;vertical-align:top;padding:9px 10px;border-bottom:1px solid rgba(138,148,166,.35)}
-  #cleared-postings th{font-size:13px;white-space:nowrap}
-  #cleared-postings td.cp-job{min-width:240px}
-  #cleared-postings td a{color:inherit;font-weight:600;text-decoration:underline;text-underline-offset:2px}
-  #cleared-postings .cp-note{display:block;font-size:13px;opacity:.8;margin-top:2px}
-  #cleared-postings .cp-new{display:inline-block;margin-right:6px;padding:1px 6px;border-radius:4px;background:#15803d;color:#fff;font-size:12px;font-weight:600}
-  #cleared-postings .cp-nowrap{white-space:nowrap}`;
+  var PAGE = 25;
+  var rows = [], last = null, filter = "All", showPass = false, page = 0, opened = false, polling = false;
+  var LABEL = { New: "Unreviewed", Watching: "Watching", Pursuing: "Pursuing", Pass: "Pass" };
 
-  const el = (tag, props = {}, kids = []) => {
-    const n = Object.assign(document.createElement(tag), props);
-    kids.forEach((k) => n.append(k));
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined) n.textContent = text;
     return n;
-  };
-  const select = (label, options) => {
-    const s = el('select');
-    s.setAttribute('aria-label', label);
-    options.forEach(([v, t]) => s.append(el('option', { value: v, textContent: t })));
-    return s;
-  };
-
-  document.head.append(el('style', { textContent: CSS }));
-  const focus = el('input', { className: 'cp-focus', type: 'text', maxLength: 200, placeholder: 'Optional focus, e.g. Splunk in Chantilly' });
-  focus.setAttribute('aria-label', 'Search focus');
-  const go = el('button', { className: 'cp-go', type: 'button', textContent: 'Find new postings' });
-  const msg = el('p', { className: 'cp-msg' });
-  msg.setAttribute('role', 'status');
-  const find = el('input', { type: 'search', placeholder: 'Filter this list' });
-  find.setAttribute('aria-label', 'Filter this list');
-  const show = select('Show', [['active', 'All but passed'], ['latest', 'Latest search only'], ['Watching', 'Watching'], ['Pursuing', 'Pursuing'], ['Pass', 'Passed'], ['all', 'Everything']]);
-  const match = select('Skill match', [['', 'Any skill match'], ['Strong', 'Strong'], ['Possible', 'Possible'], ['Weak', 'Weak']]);
-  const count = el('span', { className: 'cp-nowrap' });
-  const body = el('tbody');
-  const head = el('tr', {}, ['Vacancy', 'Firm', 'Location', 'Match', 'Polygraph', 'Posted', 'Status'].map((t) => {
-    const h = el('th', { textContent: t }); h.scope = 'col'; return h;
-  }));
-  root.append(
-    el('div', { className: 'cp-bar' }, [focus, go]), msg,
-    el('div', { className: 'cp-bar' }, [find, show, match, count]),
-    el('div', { className: 'cp-wrap' }, [el('table', {}, [el('thead', {}, [head]), body])]));
-
-  let rows = [];
-  let last = null;
-
-  const say = (text, isError) => { msg.textContent = text; msg.classList.toggle('err', !!isError); };
-  async function api(url, opts) {
-    const r = await fetch(url, opts);
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw Object.assign(new Error(j.error || `Request failed (${r.status})`), { status: r.status });
-    return j;
   }
-  const day = (s) => {
-    const [y, m, d] = s.split('-').map(Number);
-    return new Date(y, m - 1, d).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-  };
+  function button(cls, text, onClick) {
+    var b = el("button", cls, text);
+    b.type = "button";
+    b.addEventListener("click", onClick);
+    return b;
+  }
 
-  function describe(s) {
-    if (!s) return 'No search run yet. This list starts with the postings you already reviewed.';
-    if (s.status === 'running') return 'Searching. This can take a few minutes, and you can leave this page.';
-    if (s.status === 'failed') return `The last search failed: ${s.error}`;
-    const when = new Date(s.finished_at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
-    const n = s.new_count === 1 ? '1 new posting' : `${s.new_count} new postings`;
-    return `Last search ${when}: ${s.new_count ? n : 'nothing new'}. ${s.known_count} already on file.`;
+  // Search
+  var bar = el("div", "search-bar");
+  var focus = el("input");
+  focus.type = "text";
+  focus.maxLength = 200;
+  focus.placeholder = "Optional focus for a new search (e.g. Splunk in Chantilly)";
+  focus.setAttribute("aria-label", "Focus for a new search");
+  var go = button("", "Find new postings", startSearch);
+  focus.addEventListener("keydown", function (e) { if (e.key === "Enter" && !go.disabled) startSearch(); });
+  bar.append(focus, go);
+
+  // Filters
+  var toolbar = el("div", "toolbar");
+  var filters = el("div", "filters");
+  ["All", "Net new", "Watching", "Pursuing"].forEach(function (f) {
+    var b = button("filter-btn" + (f === "All" ? " active" : ""), f, function () {
+      filter = f;
+      page = 0;
+      filters.querySelectorAll("[data-f]").forEach(function (x) { x.classList.toggle("active", x.dataset.f === f); });
+      draw();
+    });
+    b.dataset.f = f;
+    filters.append(b);
+  });
+  var passBtn = button("filter-btn", "Pass: hidden", function () {
+    showPass = !showPass;
+    page = 0;
+    passBtn.textContent = showPass ? "Pass: visible" : "Pass: hidden";
+    passBtn.style.background = showPass ? "#FDECEA" : "";
+    draw();
+  });
+  passBtn.style.color = passBtn.style.borderColor = "#A32D2D";
+  filters.append(passBtn);
+  var tools = el("div", "search-bar");
+  tools.style.marginBottom = "0";
+  var match = el("select");
+  match.setAttribute("aria-label", "Skill match");
+  [["", "Any skill match"], ["Strong", "Strong match"], ["Possible", "Possible match"], ["Weak", "Weak match"]].forEach(function (o) {
+    var opt = el("option", "", o[1]);
+    opt.value = o[0];
+    match.append(opt);
+  });
+  match.addEventListener("change", function () { page = 0; draw(); });
+  tools.append(match);
+  toolbar.append(filters, tools);
+
+  var stamp = el("div", "timestamp");
+  var status = el("div");
+  status.setAttribute("role", "status");
+  var list = el("div");
+  var pager = el("div", "pagination");
+  var prev = button("page-btn", "← Previous", function () { page--; draw(); root.scrollIntoView(); });
+  var info = el("span", "page-info");
+  var next = button("page-btn", "Next →", function () { page++; draw(); root.scrollIntoView(); });
+  pager.append(prev, info, next);
+  var foot = el("div", "footer-note", "Vacancies that require TS/SCI with a polygraph. Searches run only when you click, and add only postings not already on file. Confirm each one is still open before acting on it.");
+  root.append(bar, toolbar, stamp, status, list, pager, foot);
+
+  function say(text, kind) {
+    status.replaceChildren();
+    if (text) status.append(el("div", "msg msg-" + (kind || "info"), text));
+  }
+  function api(url, method, body) {
+    return fetch(url, body ? { method: method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : undefined)
+      .then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (j) {
+          if (!r.ok) { var e = new Error(j.error || "Server returned " + r.status); e.status = r.status; throw e; }
+          return j;
+        });
+      });
+  }
+  function date(s) {
+    var p = s.split("-").map(Number);
+    return new Date(p[0], p[1] - 1, p[2]).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+  }
+  function isNew(p) { return !!last && last.status === "done" && p.scan_id === last.id; }
+
+  function showScan() {
+    var running = !!last && last.status === "running";
+    go.disabled = running;
+    go.textContent = running ? "Searching..." : "Find new postings";
+    go.style.opacity = running ? "0.5" : "";
+    if (!last) { stamp.textContent = "No search run yet. Showing your starting list."; say(""); return; }
+    if (running) { say("⏳ Searching for new postings. This can take a few minutes, and you can leave this page."); return; }
+    stamp.textContent = "Last search: " + new Date(last.finished_at).toLocaleString();
+    if (last.status === "failed") { say("The last search failed: " + last.error, "error"); return; }
+    var known = last.known_count + " already on file.";
+    say(last.new_count ? last.new_count + (last.new_count === 1 ? " new posting. " : " new postings. ") + known : "Nothing new this time. " + known);
   }
 
   function draw() {
-    const q = find.value.trim().toLowerCase();
-    const list = rows.filter((p) => {
-      if (show.value === 'active' && p.status === 'Pass') return false;
-      if (show.value === 'latest' && !(last && p.scan_id === last.id)) return false;
-      if (STATUS.includes(show.value) && p.status !== show.value) return false;
-      if (match.value && p.skill_match !== match.value) return false;
-      return !q || [p.firm, p.title, p.location, p.notes].join(' ').toLowerCase().includes(q);
+    var shown = rows.filter(function (p) {
+      if (p.status === "Pass" && !showPass) return false;
+      if (filter === "Net new" && !isNew(p)) return false;
+      if ((filter === "Watching" || filter === "Pursuing") && p.status !== filter) return false;
+      return !match.value || p.skill_match === match.value;
     });
-    count.textContent = `${list.length} of ${rows.length}`;
-    body.replaceChildren(...list.map(line));
-    if (!list.length) {
-      const td = el('td', { colSpan: 7, textContent: 'No postings match these filters.' });
-      body.append(el('tr', {}, [td]));
-    }
+    var pages = Math.max(1, Math.ceil(shown.length / PAGE));
+    page = Math.min(Math.max(page, 0), pages - 1);
+    list.replaceChildren();
+    shown.slice(page * PAGE, (page + 1) * PAGE).forEach(function (p) { list.append(card(p)); });
+    if (!shown.length) list.append(el("p", "msg-empty", "No postings match this filter."));
+    pager.style.display = pages > 1 ? "" : "none";
+    prev.disabled = page === 0;
+    next.disabled = page >= pages - 1;
+    info.textContent = "Page " + (page + 1) + " of " + pages + " (" + shown.length + " postings)";
   }
 
-  const STATUS = ['New', 'Watching', 'Pursuing', 'Pass'];
-  function line(p) {
-    const job = el('td', { className: 'cp-job' });
-    if (last && last.status === 'done' && p.scan_id === last.id) job.append(el('span', { className: 'cp-new', textContent: 'Net new' }));
-    if (/^https?:\/\//i.test(p.url)) job.append(el('a', { href: p.url, target: '_blank', rel: 'noopener noreferrer', textContent: p.title }));
-    else job.append(p.title);
-    if (p.notes) job.append(el('span', { className: 'cp-note', textContent: p.notes }));
-    const pick = select(`Status of ${p.title} at ${p.firm}`, STATUS.map((s) => [s, s]));
-    pick.value = p.status;
-    pick.addEventListener('change', async () => {
-      const before = p.status;
-      pick.disabled = true;
-      try {
-        await api(`/api/postings/${p.id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ status: pick.value }) });
-        p.status = pick.value;
+  function card(p) {
+    var box = el("div", "card"), head = el("div", "card-header"), left = el("div"), right = el("div", "card-actions");
+    left.style.flex = "1";
+    left.style.minWidth = "0";
+    left.append(el("p", "card-title", p.title), el("p", "card-agency", p.firm + " · " + (p.location || "Location not stated")));
+    var badges = el("div", "badges");
+    if (isNew(p)) badges.append(el("span", "badge badge-purple", "Net new"));
+    badges.append(el("span", "badge " + ({ Strong: "badge-green", Possible: "badge-orange" }[p.skill_match] || "badge-saved"), p.skill_match + " match"));
+    badges.append(el("span", "badge badge-blue", p.polygraph === "Type not stated" ? "Polygraph, type not stated" : p.polygraph + " polygraph"));
+    left.append(badges, el("p", "card-meta", p.posted_on ? "Posted " + date(p.posted_on) : "Posting date not stated"));
+    if (p.notes) left.append(el("p", "card-meta", p.notes));
+
+    var sel = el("select");
+    sel.setAttribute("aria-label", "Status of " + p.title + " at " + p.firm);
+    Object.keys(LABEL).forEach(function (s) {
+      var o = el("option", "", LABEL[s]);
+      o.value = s;
+      sel.append(o);
+    });
+    sel.value = p.status;
+    sel.addEventListener("change", function () {
+      var want = sel.value;
+      sel.disabled = true;
+      api("/api/postings/" + p.id, "PATCH", { status: want }).then(function () {
+        p.status = want;
         draw();
-      } catch (e) {
-        pick.value = before;
-        say(`Status not saved: ${e.message}`, true);
-      }
-      pick.disabled = false;
+      }).catch(function (e) {
+        sel.disabled = false;
+        sel.value = p.status;
+        say("Status not saved: " + e.message, "error");
+      });
     });
-    return el('tr', {}, [job,
-      el('td', { textContent: p.firm }), el('td', { textContent: p.location || 'Not stated' }),
-      el('td', { textContent: p.skill_match }), el('td', { textContent: p.polygraph }),
-      el('td', { className: 'cp-nowrap', textContent: p.posted_on ? day(p.posted_on) : 'Not stated' }), el('td', {}, [pick])]);
-  }
-
-  async function load() {
-    const d = await api('/api/postings');
-    rows = d.postings;
-    last = d.lastScan;
-    const running = !!last && last.status === 'running';
-    go.disabled = running;
-    go.textContent = running ? 'Searching…' : 'Find new postings';
-    say(describe(last), !!last && last.status === 'failed');
-    draw();
-    if (running) setTimeout(() => poll(last.id), 4000);
-  }
-
-  let polling = null;
-  async function poll(id) {
-    if (polling && polling !== id) return;
-    polling = id;
-    try {
-      const { scan } = await api(`/api/postings/scans/${id}`);
-      if (scan.status === 'running') { setTimeout(() => poll(id), 4000); return; }
-      polling = null;
-      await load();
-    } catch (e) {
-      setTimeout(() => poll(id), 10000); // brief network loss: keep checking
+    right.append(sel);
+    if (/^https?:\/\//i.test(p.url)) {
+      var a = el("a", "sam-link", "View posting →");
+      a.href = p.url;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      right.append(a);
     }
+    head.append(left, right);
+    box.append(head);
+    return box;
   }
 
-  go.addEventListener('click', async () => {
+  function load() {
+    return api("/api/postings").then(function (d) {
+      rows = d.postings;
+      last = d.lastScan;
+      showScan();
+      draw();
+      if (last && last.status === "running") poll(last.id);
+    });
+  }
+  function poll(id) {
+    if (polling) return;
+    polling = true;
+    (function check() {
+      api("/api/postings/scans/" + id).then(function (d) {
+        if (d.scan.status === "running") { setTimeout(check, 4000); return; }
+        polling = false;
+        page = 0;
+        return load();
+      }).catch(function () { polling = true; setTimeout(check, 10000); });
+    })();
+  }
+  function startSearch() {
     go.disabled = true;
-    try {
-      await api('/api/postings/scan', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ focus: focus.value }) });
-      await load();
-    } catch (e) {
-      if (e.status === 409) { await load().catch(() => {}); return; }
+    api("/api/postings/scan", "POST", { focus: focus.value }).then(load).catch(function (e) {
+      if (e.status === 409) return load();
       go.disabled = false;
-      say(e.message, true);
-    }
-  });
-  focus.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !go.disabled) go.click(); });
-  find.addEventListener('input', draw);
-  show.addEventListener('change', draw);
-  match.addEventListener('change', draw);
-  load().catch((e) => say(`Could not load postings: ${e.message}`, true));
+      say(e.message, "error");
+    });
+  }
+
+  window.openPostings = function () {
+    if (opened) return;
+    opened = true;
+    say("Loading postings...");
+    load().catch(function (e) { opened = false; say("Error loading postings: " + e.message, "error"); });
+  };
+  if (location.hash === "#postings") window.switchTab("postings");
 })();
