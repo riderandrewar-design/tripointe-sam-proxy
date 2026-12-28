@@ -1,17 +1,23 @@
 const express = require("express");
 const fetch = require("node-fetch");
 const path = require("path");
+const crypto = require("crypto");
 const { Pool } = require("pg");
+const { createPostings } = require("./postings");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const SAM_API_KEY = process.env.SAM_API_KEY;
-const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
+const SAM_API_KEY = (process.env.SAM_API_KEY || "").trim();
+const ANTHROPIC_API_KEY = (process.env.ANTHROPIC_API_KEY || "").trim();
+const DASHBOARD_PASSWORD = process.env.DASHBOARD_PASSWORD || "";
 
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  ssl: { rejectUnauthorized: false }
+  ssl: { rejectUnauthorized: false },
+  connectionTimeoutMillis: 15000
 });
+// Without this, a dropped idle connection would crash the whole app.
+pool.on("error", function(err) { console.error("Database connection dropped:", err.message); });
 
 app.use(function(req, res, next) {
   res.header("Access-Control-Allow-Origin", "*");
@@ -22,11 +28,27 @@ app.use(function(req, res, next) {
 });
 
 app.use(express.json());
-app.use(express.static(path.join(__dirname, "public")));
 
 app.get("/health", function(_req, res) {
   res.json({ status: "ok", key: SAM_API_KEY ? "set" : "missing", anthropic: ANTHROPIC_API_KEY ? "set" : "missing" });
 });
+
+// ── LOGIN ─────────────────────────────────────────────────
+// Off until DASHBOARD_PASSWORD is set in Railway. Any user name works.
+app.use(function(req, res, next) {
+  if (!DASHBOARD_PASSWORD) return next();
+  var auth = Buffer.from((req.headers.authorization || "").replace(/^Basic /i, ""), "base64").toString();
+  var given = auth.slice(auth.indexOf(":") + 1);
+  var hash = function(v) { return crypto.createHash("sha256").update(v).digest(); };
+  if (crypto.timingSafeEqual(hash(given), hash(DASHBOARD_PASSWORD))) return next();
+  res.set("WWW-Authenticate", 'Basic realm="Dashboard", charset="UTF-8"');
+  res.status(401).send("Password required");
+});
+
+app.use(express.static(path.join(__dirname, "public")));
+
+// ── CLEARED POSTINGS (page: /postings.html) ───────────────
+app.use(createPostings({ pool: pool, apiKey: ANTHROPIC_API_KEY, fetchImpl: global.fetch || fetch }));
 
 // ── STATUSES ──────────────────────────────────────────────
 app.get("/statuses", async function(req, res) {
@@ -90,6 +112,83 @@ app.post("/opportunities/delete", async function(req, res) {
   }
 });
 
+// SAM.gov takes one NAICS code per request and limits requests per day,
+// so results are kept for an hour and paging is done here.
+const SAM_CACHE_MS = 60 * 60 * 1000;
+const SAM_PAGE = 1000;
+const samCache = new Map();
+
+function samError(status, message, detail) {
+  var err = new Error(message);
+  err.status = status;
+  err.detail = detail;
+  return err;
+}
+
+async function fetchNaics(code, base) {
+  var params = new URLSearchParams(Object.assign({}, base, { api_key: SAM_API_KEY, ncode: code, limit: String(SAM_PAGE), offset: "0" }));
+  // Never log this address: it contains the API key.
+  console.log("SAM.gov: requesting NAICS " + code + ", " + base.postedFrom + " to " + base.postedTo);
+  var controller = new AbortController();
+  var timer = setTimeout(function() { controller.abort(); }, 60000);
+  var samRes, text;
+  try {
+    samRes = await fetch("https://api.sam.gov/opportunities/v2/search?" + params.toString(),
+      { signal: controller.signal, headers: { "Accept": "application/json", "Accept-Encoding": "identity" } });
+    text = await samRes.text();
+  } catch(err) {
+    console.error("SAM.gov: NAICS " + code + " request failed (" + err.name + ")");
+    throw samError(502, "Could not reach SAM.gov. Try again in a few minutes.");
+  } finally {
+    clearTimeout(timer);
+  }
+  if (SAM_API_KEY) text = text.split(SAM_API_KEY).join("[key]");
+  console.log("SAM.gov: NAICS " + code + " answered " + samRes.status);
+  if (samRes.status === 404) return { rows: [], total: 0, empty404: true };
+  if (!samRes.ok) {
+    var detail = text.slice(0, 300);
+    console.error("SAM.gov detail:", detail);
+    if (samRes.status === 401 || samRes.status === 403) throw samError(502, "SAM.gov rejected the API key (" + samRes.status + "). Replace SAM_API_KEY in Railway.", detail);
+    if (samRes.status === 429) throw samError(502, "SAM.gov's daily request limit is used up. Try again after it resets.", detail);
+    throw samError(502, "SAM.gov error " + samRes.status, detail);
+  }
+  var data;
+  try { data = JSON.parse(text); } catch(err) { throw samError(502, "SAM.gov sent an unreadable answer. Try again later."); }
+  var rows = data.opportunitiesData || [];
+  return { rows: rows, total: data.totalRecords || rows.length };
+}
+
+async function loadOpportunities(codes, base) {
+  // The first request goes alone, so a rejected key costs one request and not four.
+  var results = [await fetchNaics(codes[0], base)];
+  results = results.concat(await Promise.all(codes.slice(1).map(function(c) { return fetchNaics(c, base); })));
+  if (results.every(function(r) { return r.empty404; })) console.log("SAM.gov: 404 for every code. That means no data, or possibly a missing key.");
+  var seen = new Set(), all = [], truncated = false;
+  results.forEach(function(r) {
+    if (r.total > r.rows.length) truncated = true;
+    r.rows.forEach(function(o) {
+      if (o.noticeId && seen.has(o.noticeId)) return;
+      seen.add(o.noticeId);
+      all.push(o);
+    });
+  });
+  all.sort(function(a, b) { return String(b.postedDate || "").localeCompare(String(a.postedDate || "")); });
+  if (truncated) console.log("SAM.gov: more than " + SAM_PAGE + " notices for a code; narrow the dates to see them all.");
+  return { rows: all, truncated: truncated };
+}
+
+function getOpportunities(codes, base) {
+  var key = JSON.stringify([codes, base]);
+  var hit = samCache.get(key);
+  if (hit && Date.now() - hit.at < SAM_CACHE_MS) return hit.promise;
+  samCache.forEach(function(v, k) { if (Date.now() - v.at >= SAM_CACHE_MS) samCache.delete(k); });
+  if (samCache.size >= 20) samCache.delete(samCache.keys().next().value);
+  var entry = { at: Date.now(), promise: loadOpportunities(codes, base) };
+  samCache.set(key, entry);
+  entry.promise.catch(function() { if (samCache.get(key) === entry) samCache.delete(key); });
+  return entry.promise;
+}
+
 app.get("/opportunities", async function(req, res) {
   try {
     var today = new Date();
@@ -102,19 +201,15 @@ app.get("/opportunities", async function(req, res) {
     var naicsCode      = req.query.naicsCode      || "541512,541519,541330,541690";
     var typeOfSetAside = req.query.typeOfSetAside || "";
     var keyword        = (req.query.q             || "").toLowerCase().trim();
-    var pageLimit      = parseInt(req.query.limit) || 25;
-    var pageOffset     = parseInt(req.query.offset) || 0;
-    var fetchLimit     = keyword ? 250 : pageLimit;
-    var fetchOffset    = keyword ? 0   : pageOffset;
-    var paramObj = { api_key: SAM_API_KEY, postedFrom: postedFrom, postedTo: postedTo, naicsCode: naicsCode, limit: String(fetchLimit), offset: String(fetchOffset) };
-    if (typeOfSetAside) paramObj.typeOfSetAside = typeOfSetAside;
-    var url = "https://api.sam.gov/opportunities/v2/search?" + new URLSearchParams(paramObj).toString();
-    console.log("Fetching opportunities:", url);
-    var samRes = await fetch(url, { headers: { "Accept": "application/json", "Accept-Encoding": "identity" } });
-    var text = await samRes.text();
-    if (!samRes.ok) return res.status(samRes.status).json({ error: "SAM.gov error " + samRes.status, detail: text.slice(0,300) });
-    var data = JSON.parse(text);
-    var opportunities = data.opportunitiesData || [];
+    var pageLimit      = Math.max(1, parseInt(req.query.limit) || 25);
+    var pageOffset     = Math.max(0, parseInt(req.query.offset) || 0);
+    if (!SAM_API_KEY) throw samError(503, "SAM_API_KEY is not set in Railway.");
+    var codes = Array.from(new Set(String(naicsCode).split(",").map(function(c) { return c.trim(); }).filter(function(c) { return /^\d{2,6}$/.test(c); }))).slice(0, 8);
+    if (!codes.length) throw samError(400, "Enter a NAICS code of up to 6 digits.");
+    var base = { postedFrom: postedFrom, postedTo: postedTo };
+    if (typeOfSetAside) base.typeOfSetAside = typeOfSetAside;
+    var loaded = await getOpportunities(codes, base);
+    var opportunities = loaded.rows;
     if (keyword) {
       var terms = keyword.split(/\s+/).filter(Boolean);
       opportunities = opportunities.filter(function(o) {
@@ -122,12 +217,10 @@ app.get("/opportunities", async function(req, res) {
         return terms.every(function(term) { return haystack.includes(term); });
       });
     }
-    var totalFiltered = keyword ? opportunities.length : (data.totalRecords || 0);
-    var paginated = keyword ? opportunities.slice(pageOffset, pageOffset + pageLimit) : opportunities;
-    res.json({ totalRecords: totalFiltered, opportunitiesData: paginated });
+    res.json({ totalRecords: opportunities.length, opportunitiesData: opportunities.slice(pageOffset, pageOffset + pageLimit), truncated: loaded.truncated });
   } catch(err) {
     console.error("Opportunities error:", err.message);
-    res.status(500).json({ error: err.message });
+    res.status(err.status || 500).json({ error: err.message, detail: err.detail });
   }
 });
 
@@ -196,8 +289,12 @@ app.get("/primes", async function(req, res) {
 });
 
 // ── STARTUP ───────────────────────────────────────────────
-async function startServer() {
-  console.log("DATABASE_URL present:", !!process.env.DATABASE_URL);
+function databaseHost() {
+  try { var u = new URL(process.env.DATABASE_URL); return u.hostname + ":" + (u.port || 5432); }
+  catch(err) { return "not a valid address"; }
+}
+
+async function initDatabase() {
   try {
     await pool.query("SELECT 1");
     console.log("Database connection OK");
@@ -206,9 +303,12 @@ async function startServer() {
     await pool.query("CREATE TABLE IF NOT EXISTS opportunities (notice_id TEXT PRIMARY KEY, title TEXT, agency TEXT, naics_code TEXT, set_aside TEXT, type TEXT, response_deadline TEXT, ui_link TEXT, first_saved TIMESTAMP DEFAULT NOW())");
     console.log("Database ready");
   } catch(err) {
-    console.error("Database init error:", err.message);
+    console.error("Database init error:", err.message, "- trying again in 30 seconds");
+    setTimeout(initDatabase, 30000);
   }
-  app.listen(PORT, function() { console.log("Server running on port " + PORT); });
 }
 
-startServer();
+console.log("DATABASE_URL present:", !!process.env.DATABASE_URL, "- host:", databaseHost());
+if (!DASHBOARD_PASSWORD) console.log("Warning: DASHBOARD_PASSWORD is not set, so anyone with the address can use this dashboard.");
+app.listen(PORT, function() { console.log("Server running on port " + PORT); });
+initDatabase();
